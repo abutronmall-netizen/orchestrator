@@ -1,0 +1,19 @@
+{
+    "users": {
+      "default": {
+        "watchlist": ["AAPL", "MSFT", "NVDA"],
+        "thresholds": {
+          "companyNewsScore_delta": 0.15,
+          "bullishPercent_delta": 0.15,
+          "bearishPercent_delta": 0.15,
+          "buzz_delta": 0.25
+        },
+        "last_seen": {
+          "AAPL": null,
+          "MSFT": null,
+          "NVDA": null
+        }
+      }
+    }
+  }
+  

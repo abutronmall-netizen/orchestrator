@@ -1,0 +1,5 @@
+streamlit
+openai
+yfinance<1.0
+requests
+pandas

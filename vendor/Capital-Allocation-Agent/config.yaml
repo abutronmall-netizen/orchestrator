@@ -1,0 +1,38 @@
+# Capital Allocation Agent — Configuration
+# Placeholder values for institutional risk management parameters
+
+# Base risk parameters
+base_risk_per_trade: 0.01      # Max risk per trade as fraction of portfolio (e.g. 1%)
+max_portfolio_heat: 0.20       # Max aggregate portfolio heat (sum of position risks)
+heat_near_limit_threshold: 0.85  # Start scaling risk when heat > 85% of max
+
+# Drawdown controls
+drawdown_thresholds:
+  warning: 0.05   # 5% drawdown — reduce risk
+  critical: 0.10  # 10% drawdown — halt new risk
+  hard_stop: 0.15 # 15% drawdown — close/flatten
+  reduced_multiplier: 0.5  # Risk multiplier when drawdown at warning level
+
+# Regime multipliers (scale base risk by regime)
+# TREND / trending → increase risk; RANGE / CHOP → reduce; HIGH_VOL → strong reduction
+regime_multipliers:
+  trend: 1.1
+  trending: 1.0
+  range: 0.7
+  chop: 0.7
+  ranging: 0.7
+  high_vol: 0.5
+  volatile: 0.5
+  unknown: 0.5
+
+# Execution discipline
+min_execution_score: 0.6  # Minimum score to allow new trades
+execution_score_scale: 1.0 # Multiplier on allocation when above minimum
+min_confidence_threshold: 0.5  # Below this, apply confidence penalty
+low_confidence_penalty: 0.8  # Multiplier when regime confidence below threshold
+
+# Output bounds (clamp position size multiplier and risk)
+min_position_size_multiplier: 0.0
+max_position_size_multiplier: 1.0
+min_risk_per_trade: 0.0
+max_risk_per_trade: 0.01  # Cap at base risk; regime/drawdown can only reduce

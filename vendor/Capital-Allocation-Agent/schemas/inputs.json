@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://quanttradingos.io/schemas/capital-allocation-inputs.json",
+  "title": "Capital Allocation Agent Inputs",
+  "description": "Expected inputs from upstream agents (Market Regime, Portfolio Analyst, Execution Discipline)",
+  "type": "object",
+  "required": ["market_regime", "portfolio_metrics", "execution_discipline_score"],
+  "properties": {
+    "market_regime": {
+      "type": "object",
+      "description": "Regime classification from Market Regime Agent",
+      "properties": {
+        "regime": {
+          "type": "string",
+          "enum": ["trend", "trending", "range", "ranging", "chop", "choppy", "high_vol", "volatile", "unknown"],
+          "description": "Current market regime classification"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Regime classification confidence (0-1)"
+        }
+      },
+      "additionalProperties": true
+    },
+    "portfolio_metrics": {
+      "type": "object",
+      "description": "Metrics from Portfolio Analyst Agent",
+      "properties": {
+        "current_pnl": { "type": "number", "description": "Current period PnL" },
+        "portfolio_heat": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Current aggregate risk exposure"
+        },
+        "drawdown": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Current drawdown as fraction of peak equity"
+        },
+        "open_positions": { "type": "integer", "minimum": 0 },
+        "total_exposure": { "type": "number", "description": "Gross notional exposure" }
+      },
+      "additionalProperties": true
+    },
+    "execution_discipline_score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Execution quality/discipline score from Execution Discipline Agent (0-1)"
+    }
+  },
+  "additionalProperties": false
+}

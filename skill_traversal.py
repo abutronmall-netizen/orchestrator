@@ -14,12 +14,20 @@ try:
 except ImportError:
     pass
 
-# Add data-ingestion-service to path for db.connection
-_svc = Path(__file__).resolve().parent.parent / "data-ingestion-service"
-if str(_svc) not in sys.path:
+# Add data-ingestion-service to path for db.connection when that sibling exists.
+try:
+    from orchestrator.paths import workspace_root as _workspace_root
+except ImportError:
+    from paths import workspace_root as _workspace_root
+
+_svc = _workspace_root() / "data-ingestion-service"
+if _svc.is_dir() and str(_svc) not in sys.path:
     sys.path.insert(0, str(_svc))
 
-import openai
+try:
+    import openai
+except ImportError:  # pragma: no cover - optional on a keyless deploy
+    openai = None  # type: ignore[assignment]
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 EMBEDDING_DIMENSIONS = 1536
@@ -30,7 +38,10 @@ RELATED_NODE_SIMILARITY_THRESHOLD = 0.65
 
 def get_embedding(text: str) -> list[float]:
     """Generate embedding for a query string."""
-    client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if openai is None or not api_key:
+        raise RuntimeError("OPENAI_API_KEY is not configured; skill-graph embeddings are unavailable")
+    client = openai.OpenAI(api_key=api_key)
     response = client.embeddings.create(
         model=EMBEDDING_MODEL,
         input=text.replace("\n", " "),

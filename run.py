@@ -19,13 +19,23 @@ from datetime import datetime
 
 import pandas as pd
 
+try:
+    from orchestrator.bootstrap import ensure_orchestrator_package, load_local
+except ImportError:
+    from bootstrap import ensure_orchestrator_package, load_local
+
+ensure_orchestrator_package()
+_paths = load_local("paths")
+_loader = load_local("agent_loader")
+
 DISCIPLINE_CACHE_FILENAME = "discipline_last_score.json"
 
-# Repo root = parent of orchestrator/
-ROOT = Path(__file__).resolve().parent.parent
+# Directory that contains the agent checkouts (vendor/ in this repo).
+ROOT = _paths.workspace_root()
 
-# Add agent roots to path so we can import them
+
 def _setup_paths(extra: list[str] | None = None) -> None:
+    """Kept for callers that still poke sys.path. Imports go through agent_loader."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     names = ["Capital-Allocation-Agent", "Market-Regime-Agent", "Portfolio-Analyst-Agent"]
@@ -59,8 +69,12 @@ def run_portfolio(holdings_path: Path, prices_df: pd.DataFrame) -> dict:
     Run Portfolio-Analyst-Agent compute_portfolio(holdings_df, prices_df).
     If holdings symbols are not all in prices_df, fetch portfolio prices via yfinance.
     """
-    _setup_paths()
-    from app import compute_portfolio, fetch_prices  # Portfolio-Analyst-Agent
+    compute_portfolio = _loader.import_agent_attr(
+        "Portfolio-Analyst-Agent", "app", "compute_portfolio"
+    )
+    fetch_prices = _loader.import_agent_attr(
+        "Portfolio-Analyst-Agent", "app", "fetch_prices"
+    )
 
     holdings_df = pd.read_csv(holdings_path)
     if "symbol" not in holdings_df.columns or "shares" not in holdings_df.columns:
@@ -97,8 +111,9 @@ def run_portfolio(holdings_path: Path, prices_df: pd.DataFrame) -> dict:
 
 def run_regime(prices: pd.DataFrame, state_dir: Path, skill_context: str | None = None):
     """Run Market-Regime-Agent; return RegimeDecision as dict."""
-    _setup_paths()
-    from src.agent import MarketRegimeAgent  # Market-Regime-Agent
+    MarketRegimeAgent = _loader.import_agent_attr(
+        "Market-Regime-Agent", "src.agent", "MarketRegimeAgent"
+    )
 
     memory_path = str(state_dir / "regime_memory.json")
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -110,8 +125,9 @@ def run_regime(prices: pd.DataFrame, state_dir: Path, skill_context: str | None 
 
 def run_allocation(inputs: dict, config_path: Path, skill_context: str | None = None) -> dict:
     """Run Capital-Allocation-Agent; return decision dict."""
-    _setup_paths()
-    from agent import CapitalAllocationAgent  # Capital-Allocation-Agent
+    CapitalAllocationAgent = _loader.import_agent_attr(
+        "Capital-Allocation-Agent", "agent", "CapitalAllocationAgent"
+    )
 
     agent = CapitalAllocationAgent(config_path=str(config_path))
     # skill_context is available for future agent use; not passed to avoid signature change
@@ -142,10 +158,10 @@ def set_cached_discipline_score(state_dir: Path, score: float) -> None:
 
 def _run_execution_discipline(trades_path: Path, plan_path: Path, regime_label: str, state_dir: Path) -> float:
     """Run Execution-Discipline-Agent; return compliance_score (0..1)."""
-    _setup_paths(extra=["Execution-Discipline-Agent"])
-    import pandas as pd
     import json
-    from src.agent import ExecutionDisciplineAgent  # Execution-Discipline-Agent
+    ExecutionDisciplineAgent = _loader.import_agent_attr(
+        "Execution-Discipline-Agent", "src.agent", "ExecutionDisciplineAgent"
+    )
 
     trades = pd.read_csv(trades_path)
     plan = json.loads(plan_path.read_text())
@@ -168,11 +184,16 @@ def _run_guardian(
     skill_context: str | None = None,
 ) -> dict:
     """Run Capital-Guardian-Agent; return decision + optional stop_distance and position_size."""
-    _setup_paths(extra=["Capital-Guardian-Agent"])
-    from schemas import TradeInput  # Capital-Guardian-Agent
-    from risk_engine import CapitalGuardian
-    from stop_loss import calculate_stop_loss
-    from position_sizer import calculate_position_size
+    TradeInput = _loader.import_agent_attr("Capital-Guardian-Agent", "schemas", "TradeInput")
+    CapitalGuardian = _loader.import_agent_attr(
+        "Capital-Guardian-Agent", "risk_engine", "CapitalGuardian"
+    )
+    calculate_stop_loss = _loader.import_agent_attr(
+        "Capital-Guardian-Agent", "stop_loss", "calculate_stop_loss"
+    )
+    calculate_position_size = _loader.import_agent_attr(
+        "Capital-Guardian-Agent", "position_sizer", "calculate_position_size"
+    )
 
     # Map regime label to guardian regime (trend, range, choppy)
     r = regime_label.upper()
@@ -222,7 +243,7 @@ def run_pipeline(
     Run full pipeline: regime → portfolio → [execution-discipline] → allocation → [guardian].
     Returns dict with keys: regime, portfolio, decision, and optionally execution_discipline_score, guardian_guardrails.
     """
-    from orchestrator.adapters import build_capital_allocation_inputs
+    build_capital_allocation_inputs = load_local("adapters").build_capital_allocation_inputs
 
     prices = load_prices(prices_path)
     prices_df = prices_for_portfolio(prices)
@@ -282,25 +303,25 @@ def main() -> int:
     parser.add_argument(
         "--prices",
         type=Path,
-        default=ROOT / "Market-Regime-Agent" / "data" / "sample_prices.csv",
+        default=_paths.default_prices(),
         help="Path to prices CSV (date + ticker columns)",
     )
     parser.add_argument(
         "--state-dir",
         type=Path,
-        default=ROOT / "orchestrator" / "state",
+        default=_paths.state_dir(),
         help="Directory for regime memory etc.",
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=ROOT / "Capital-Allocation-Agent" / "config.yaml",
+        default=_paths.default_config(),
         help="Path to Capital-Allocation-Agent config",
     )
     parser.add_argument(
         "--holdings",
         type=Path,
-        default=ROOT / "Portfolio-Analyst-Agent" / "portfolio.csv",
+        default=_paths.default_holdings(),
         help="Path to holdings CSV (symbol, shares [, avg_price])",
     )
     parser.add_argument(

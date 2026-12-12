@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://quanttradingos.io/schemas/capital-allocation-outputs.json",
+  "title": "Capital Allocation Agent Outputs",
+  "description": "Allocation decision consumed by Execution Engine and Strategy Agents",
+  "type": "object",
+  "required": [
+    "risk_mode",
+    "max_risk_per_trade",
+    "position_size_multiplier",
+    "allow_trade",
+    "reason"
+  ],
+  "properties": {
+    "risk_mode": {
+      "type": "string",
+      "enum": ["normal", "reduced", "halt", "emergency"],
+      "description": "Current risk mode governing allocation behavior"
+    },
+    "max_risk_per_trade": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Maximum risk (e.g. dollar or fraction) allowed per new trade"
+    },
+    "position_size_multiplier": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Multiplier applied to base position size (0 = no new trades)"
+    },
+    "allow_trade": {
+      "type": "boolean",
+      "description": "Allow/deny flag for new trade execution"
+    },
+    "reason": {
+      "type": "string",
+      "description": "Human-readable explanation for the decision"
+    }
+  },
+  "additionalProperties": false
+}
