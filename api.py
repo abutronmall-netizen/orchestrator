@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 try:
@@ -101,9 +101,9 @@ class TradeJournalRequest(BaseModel):
 class BacktestRequest(BaseModel):
     """Input for running a backtest (Phase 3: agent-integrated backtesting)."""
 
-    symbol: str = Field("SPY", description="Ticker symbol to backtest")
-    data_source: str = Field("csv", description="'csv' = use csv_path or default sample; 'data_service' = use DATA_SERVICE_URL")
-    csv_path: Optional[str] = Field(None, description="Path to OHLCV CSV (used when data_source=csv); default: qtos-core sample")
+    symbol: str = Field("XAUUSD", description="XAUUSD, EURUSD, GBPUSD, US500, or a Yahoo symbol")
+    data_source: str = Field("live", description="'live' = Yahoo/Stooq OHLC; 'csv' requires csv_path; 'data_service' uses DATA_SERVICE_URL")
+    csv_path: Optional[str] = Field(None, description="Explicit CSV path when data_source=csv. Sample prices are not used.")
     initial_cash: float = Field(100_000.0, gt=0, description="Starting portfolio value")
     quantity: float = Field(50.0, gt=0, description="Shares to buy (buy_and_hold strategy)")
     strategy_type: str = Field("buy_and_hold", description="Strategy: currently only 'buy_and_hold'")
@@ -232,55 +232,42 @@ app = FastAPI(
 )
 
 
-_STATUS_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>QuantTradingOS Orchestrator</title>
-  <style>
-    :root { color-scheme: light dark; }
-    body { font-family: Georgia, "Iowan Old Style", serif; margin: 0; background: #f4f1ea; color: #1c1915; }
-    main { max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    h1 { font-size: 1.8rem; line-height: 1.2; margin-bottom: 0.25rem; }
-    h2 { font-size: 1.05rem; margin-top: 2rem; }
-    p, li { line-height: 1.5; }
-    a { color: #0f3d32; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
-    .card { background: #fffdf8; border: 1px solid #ddd4c4; border-radius: 10px; padding: 0.9rem 1rem; }
-    ul { padding-left: 1.2rem; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>QuantTradingOS Orchestrator</h1>
-    <p>Paper pipeline on Vercel Hobby: regime, portfolio, allocation, and an optional guardian. Nothing here talks to a broker.</p>
-    <div class="card">
-      <p><a href="/docs">API docs</a> · <a href="/openapi.json">OpenAPI</a> · <a href="/health">Health</a> · <a href="/regime">Regime</a></p>
-      <p><a href="/decision">Decision</a> · <a href="/backtest?symbol=SPY">Backtest</a></p>
-    </div>
-    <h2>What is live</h2>
-    <ul>
-      <li><code>GET /regime</code> and <code>GET /decision</code> run the vendored agents on a bundled price series (not a live feed).</li>
-      <li><code>GET /backtest</code> runs qtos-core buy-and-hold on the vendored sample CSV.</li>
-      <li><code>POST /guardian</code> runs Capital-Guardian risk checks.</li>
-    </ul>
-    <h2>What is stubbed</h2>
-    <ul>
-      <li>Finnhub and OpenAI endpoints return <code>status: degraded</code> until a caller supplies keys. No secrets are stored in this deploy.</li>
-      <li>The skill graph needs Postgres and an OpenAI embedding key, so it returns empty context.</li>
-      <li>The in-process scheduler does not run on Vercel. There is no data-ingestion service and no live trading.</li>
-    </ul>
-  </main>
-</body>
-</html>
-"""
+def _unavailable(exc: Exception):
+    sources = getattr(exc, "sources_tried", None) or []
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "DATA UNAVAILABLE",
+            "detail": str(exc),
+            "sources_tried": sources,
+            "live_trading": False,
+        },
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    """Status page with links into the API."""
-    return _STATUS_HTML
+    """Live gold dashboard. Renders an explicit error if every market source fails."""
+    page = load_local("live_pipeline")
+    try:
+        payload = page.dashboard_payload(_paths.state_dir())
+        return page.render_dashboard(payload)
+    except Exception as exc:
+        LOG.exception("Dashboard data failed")
+        return page.render_dashboard(None, error=f"DATA UNAVAILABLE. {exc}")
+
+
+@app.get("/api/dashboard")
+def dashboard_json():
+    """Same figures as the dashboard, as JSON."""
+    try:
+        payload = load_local("live_pipeline").dashboard_payload(_paths.state_dir())
+        return _json_safe(payload)
+    except Exception as exc:
+        if exc.__class__.__name__ == "LiveDataUnavailable":
+            return _unavailable(exc)
+        LOG.exception("Dashboard JSON failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/health")
@@ -294,22 +281,19 @@ def health():
         "openai_configured": bool(os.environ.get("OPENAI_API_KEY")),
         "finnhub_configured": bool(os.environ.get("FINNHUB_API_KEY")),
         "agents": _paths.vendored_agents(),
-        "prices": str(_paths.default_prices().name),
+        "prices": "live",
     }
 
 
 @app.get("/regime")
 def regime():
-    """Run Market-Regime-Agent on the bundled prices and return JSON."""
-    run_mod = load_local("run")
-    prices_path = _paths.default_prices()
-    if not prices_path.exists():
-        raise HTTPException(status_code=400, detail=f"Prices file not found: {prices_path}")
+    """Market regime on live gold, for D1 plus H4, H1, and M15."""
     try:
-        prices = run_mod.load_prices(prices_path)
-        decision = run_mod.run_regime(prices, _paths.state_dir())
+        decision = load_local("live_pipeline").gold_regimes(_paths.state_dir())
         return _json_safe(decision)
     except Exception as exc:
+        if exc.__class__.__name__ == "LiveDataUnavailable":
+            return _unavailable(exc)
         LOG.exception("Regime failed")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -321,6 +305,35 @@ def run_decision(body: Optional[DecisionRequest] = None):
     Optionally pass execution_trades_path + execution_plan_path for real discipline score; set include_guardian=True for guardian guardrails.
     """
     req = body or DecisionRequest()
+    if not req.prices_path:
+        try:
+            result = load_local("live_pipeline").live_risk_decision(
+                _paths.state_dir(),
+                _paths.default_config(),
+                execution_score=req.execution_score,
+                include_guardian=req.include_guardian,
+            )
+        except Exception as exc:
+            if exc.__class__.__name__ == "LiveDataUnavailable":
+                return _unavailable(exc)
+            LOG.exception("Live decision failed")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        regime_performance = _performance("Market-Regime-Agent")
+        sentiment_performance = _performance("Sentiment-Shift-Alert-Agent")
+        insider_performance = _performance("Equity-Insider-Intelligence-Agent")
+        result["verified_performance"] = {
+            "regime": regime_performance,
+            "sentiment": sentiment_performance,
+            "insider": insider_performance,
+            "total_weight": (
+                regime_performance["skill_percentile"]
+                + sentiment_performance["skill_percentile"]
+                + insider_performance["skill_percentile"]
+            ),
+        }
+        result["skill_context_loaded"] = False
+        return _json_safe(result)
+
     prices_path = _resolve_path(req.prices_path, _paths.default_prices())
     holdings_path = _resolve_path(req.holdings_path, _paths.default_holdings())
     config_path = _resolve_path(None, _paths.default_config())
@@ -425,12 +438,73 @@ def run_decision_get(
 # ---------- Backtest (Phase 3: agent-integrated backtesting) ----------
 
 
+def _live_buy_and_hold(body: BacktestRequest) -> dict:
+    """qtos-core buy-and-hold on live daily bars. Sample CSV is never substituted."""
+    import pandas as pd
+
+    bars = load_local("live_data").get_ohlc(body.symbol, "D1")
+    data = bars.df.copy()
+    data = data.loc[data.index >= pd.Timestamp("2026-01-01", tz="UTC")]
+    if len(data) < 2:
+        raise load_local("live_data").LiveDataUnavailable(
+            f"DATA UNAVAILABLE: {body.symbol} has fewer than two daily bars in 2026",
+            [bars.source],
+        )
+    data.attrs["symbol"] = bars.instrument
+    first = float(data["close"].iloc[0])
+    quantity = body.quantity
+    note = None
+    if quantity * first > body.initial_cash:
+        quantity = max(0.001, round(body.initial_cash * 0.95 / first, 4))
+        note = (
+            "Requested quantity cost more than the starting cash at the first live price, "
+            f"so quantity was reduced to {quantity}."
+        )
+    runner = load_local("backtest_runner")
+    result = runner.run_backtest(
+        data=data,
+        symbol=bars.instrument,
+        initial_cash=body.initial_cash,
+        quantity=quantity,
+        strategy_type=body.strategy_type,
+    )
+    result["data_source"] = bars.source
+    result["last_bar"] = bars.last_bar
+    result["symbol_used"] = bars.symbol_used
+    result["window"] = "2026-01-01 to last daily bar"
+    result["quantity_used"] = quantity
+    result["live_trading"] = False
+    if note:
+        result["note"] = note
+    return result
+
+
 @app.post("/backtest", response_model=dict)
 def run_backtest_post(body: BacktestRequest):
     """
-    Run a backtest using qtos-core. Data from CSV path or data-ingestion-service (set DATA_SERVICE_URL).
-    Agents can call this to validate a signal before alerting (e.g. only alert if sharpe_ratio > threshold).
+    Buy-and-hold on live daily bars by default. An explicit csv_path is honored.
+    Sample prices are not used when live data is missing.
     """
+    source = (body.data_source or "live").lower()
+    if source == "csv" and not body.csv_path:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "DATA UNAVAILABLE",
+                "detail": "csv_path is required. Sample prices are not used.",
+                "sources_tried": [],
+                "live_trading": False,
+            },
+        )
+    if source == "live":
+        try:
+            return _json_safe(_live_buy_and_hold(body))
+        except Exception as exc:
+            if exc.__class__.__name__ == "LiveDataUnavailable":
+                return _unavailable(exc)
+            LOG.exception("Live backtest failed")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     csv_path = _resolve_path(body.csv_path, Path()) if body.csv_path else None
     if csv_path is not None and not csv_path.exists():
         raise HTTPException(status_code=400, detail=f"CSV not found: {csv_path}")
@@ -439,12 +513,14 @@ def run_backtest_post(body: BacktestRequest):
         result = run_backtest_from_request(
             csv_path=csv_path,
             symbol=body.symbol.upper(),
-            data_source=body.data_source,
+            data_source=source,
             initial_cash=body.initial_cash,
             quantity=body.quantity,
             strategy_type=body.strategy_type,
             period=body.period,
         )
+        if csv_path is not None:
+            result["data_source"] = f"file {csv_path}"
         return _json_safe(result)
     except ImportError as e:
         raise HTTPException(
@@ -452,6 +528,8 @@ def run_backtest_post(body: BacktestRequest):
             detail="Backtest requires qtos-core as sibling of orchestrator. Clone qtos-core into the workspace.",
         )
     except FileNotFoundError as e:
+        if "DATA UNAVAILABLE" in str(e):
+            return _unavailable(e)
         raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -462,8 +540,8 @@ def run_backtest_post(body: BacktestRequest):
 
 @app.get("/backtest", response_model=dict)
 def run_backtest_get(
-    symbol: str = "SPY",
-    data_source: str = "csv",
+    symbol: str = "XAUUSD",
+    data_source: str = "live",
     csv_path: Optional[str] = None,
     initial_cash: float = 100_000.0,
     quantity: float = 50.0,

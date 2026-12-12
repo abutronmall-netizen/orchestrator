@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from orchestrator.paths import agent_dir, default_ohlcv, workspace_root
+    from orchestrator.paths import agent_dir, workspace_root
 except ImportError:
-    from paths import agent_dir, default_ohlcv, workspace_root
+    from paths import agent_dir, workspace_root
 
 LOG = logging.getLogger("orchestrator.backtest_runner")
 
@@ -161,12 +161,9 @@ def run_backtest_from_request(
         data = load_ohlcv_from_data_service(symbol, period=period)
     else:
         if not csv_path or not csv_path.exists():
-            # Default sample data in qtos-core
-            default_csv = default_ohlcv()
-            if default_csv.exists():
-                csv_path = default_csv
-            else:
-                raise FileNotFoundError(f"CSV not found: {csv_path}")
+            raise FileNotFoundError(
+                "DATA UNAVAILABLE: csv_path was not provided. Sample prices are not used."
+            )
         data = load_ohlcv_from_csv(csv_path, symbol)
 
     return run_backtest(

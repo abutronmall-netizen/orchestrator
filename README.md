@@ -283,7 +283,7 @@ Swagger UI at `/docs` shows the optional body fields for each endpoint so users 
 
 This repo is self-contained for Vercel's Python runtime. Sibling agents are vendored under `vendor/` (see `vendor/NOTICE.md`) and the ASGI app is `main:app` (`pyproject.toml`, `vercel.json`). `GET /` is a status page; Swagger stays at `/docs`.
 
-The default pipeline uses `data/offline_prices.csv`, a deterministic 230-day series, because the upstream sample has two rows and does not cover the portfolio tickers. It is not a live market feed. `/backtest` uses vendored qtos-core sample OHLCV. No broker credentials are read and live trading is not enabled.
+`/regime`, `/decision`, and `/backtest` use live OHLC from the Yahoo Finance chart API, with Stooq as a fallback. Gold prefers a spot symbol and labels COMEX `GC=F` when spot is unavailable. If every live source fails, the response is `DATA UNAVAILABLE`. The bundled sample file is not used. No broker credentials are read and no orders are placed. `/` is a live gold dashboard with a 2026 year-to-date H1 backtest.
 
 Without `OPENAI_API_KEY` and `FINNHUB_API_KEY`, `/sentiment-alert`, `/insider-report`, and `/trade-journal` return JSON with `status: degraded` instead of calling those APIs. The skill graph does the same when Postgres or an OpenAI key is absent. Do not commit secrets.
 
