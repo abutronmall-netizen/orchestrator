@@ -1,3 +1,4 @@
+# Vercel installs dependencies from pyproject.toml. Keep this file in sync for local pip.
 # Orchestrator + Portfolio-Analyst-Agent (compute_portfolio, fetch_prices)
 pandas>=1.5.0
 numpy>=1.22
@@ -5,7 +6,7 @@ yfinance>=0.2.0
 
 # FastAPI + Swagger/OpenAPI (python-multipart required for form/file uploads)
 fastapi>=0.100.0
-uvicorn[standard]>=0.22.0
+uvicorn>=0.22.0
 python-multipart>=0.0.6
 
 # Scheduling (interval or cron)
@@ -15,13 +16,13 @@ apscheduler>=3.10.0
 requests>=2.28.0
 httpx>=0.27.0
 
-# Database (Supabase / pgvector when needed)
-psycopg2-binary>=2.9.0
-pgvector>=0.2.0
+# Optional local .env loading. Skill-graph embeddings when OPENAI_API_KEY is set.
 python-dotenv>=1.0.0
-
-# Skill traversal embeddings
 openai>=1.0.0
 
-# Agents are imported from sibling dirs (Market-Regime-Agent, Capital-Allocation-Agent, Portfolio-Analyst-Agent).
-# Backtest requires qtos-core as sibling (see POST /backtest).
+# psycopg2-binary and pgvector are intentionally omitted. The skill graph needs a
+# Postgres database this Hobby deployment does not provision; those native
+# packages are unused here and the API degrades to empty skill context.
+# Agent source is vendored under vendor/ (see vendor/NOTICE.md), not installed
+# from git. Backtest uses vendored qtos-core. Streamlit is not installed; agent
+# UIs are stubbed at import so the pipeline functions can load.

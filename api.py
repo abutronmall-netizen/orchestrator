@@ -12,30 +12,33 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from skill_traversal import (
-    traverse_skill_graph,
-    get_shared_context,
-    get_verified_performance,
-    format_skill_context,
-)
+try:
+    from orchestrator.bootstrap import ensure_orchestrator_package, load_local
+except ImportError:
+    from bootstrap import ensure_orchestrator_package, load_local
 
-# Repo root = parent of orchestrator/
-ROOT = Path(__file__).resolve().parent.parent
+ensure_orchestrator_package()
+_paths = load_local("paths")
+_loader = load_local("agent_loader")
+_skills = load_local("skill_traversal")
+traverse_skill_graph = _skills.traverse_skill_graph
+get_verified_performance = _skills.get_verified_performance
+format_skill_context = _skills.format_skill_context
 
-# Default paths (relative to repo root)
-DEFAULT_PRICES = ROOT / "Market-Regime-Agent" / "data" / "sample_prices.csv"
-DEFAULT_HOLDINGS = ROOT / "Portfolio-Analyst-Agent" / "portfolio.csv"
-DEFAULT_CONFIG = ROOT / "Capital-Allocation-Agent" / "config.yaml"
-DEFAULT_STATE_DIR = ROOT / "orchestrator" / "state"
-DEFAULT_PLAN = ROOT / "Execution-Discipline-Agent" / "data" / "plan.example.json"
+LOG = logging.getLogger("orchestrator.api")
+
+# Workspace that holds vendored (or sibling) agent checkouts.
+ROOT = _paths.workspace_root()
 
 
 class DecisionRequest(BaseModel):
@@ -98,9 +101,9 @@ class TradeJournalRequest(BaseModel):
 class BacktestRequest(BaseModel):
     """Input for running a backtest (Phase 3: agent-integrated backtesting)."""
 
-    symbol: str = Field("SPY", description="Ticker symbol to backtest")
-    data_source: str = Field("csv", description="'csv' = use csv_path or default sample; 'data_service' = use DATA_SERVICE_URL")
-    csv_path: Optional[str] = Field(None, description="Path to OHLCV CSV (used when data_source=csv); default: qtos-core sample")
+    symbol: str = Field("XAUUSD", description="XAUUSD, EURUSD, GBPUSD, US500, or a Yahoo symbol")
+    data_source: str = Field("live", description="'live' = Yahoo/Stooq OHLC; 'csv' requires csv_path; 'data_service' uses DATA_SERVICE_URL")
+    csv_path: Optional[str] = Field(None, description="Explicit CSV path when data_source=csv. Sample prices are not used.")
     initial_cash: float = Field(100_000.0, gt=0, description="Starting portfolio value")
     quantity: float = Field(50.0, gt=0, description="Shares to buy (buy_and_hold strategy)")
     strategy_type: str = Field("buy_and_hold", description="Strategy: currently only 'buy_and_hold'")
@@ -112,32 +115,106 @@ def _resolve_path(value: Optional[str], default: Path) -> Path:
         return default
     p = Path(value)
     if not p.is_absolute():
+        # Allow paths relative to the repo (data/...) or the agent workspace (vendor/...).
+        candidate = Path(__file__).resolve().parent / p
+        if candidate.exists():
+            return candidate
         p = ROOT / p
     return p
 
 
+def _json_safe(value: Any) -> Any:
+    """Turn numpy/NaN values into JSON-friendly objects."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return None
+    type_name = type(value).__name__
+    if type_name == "DataFrame":
+        frame = value.copy()
+        frame.index = frame.index.map(str)
+        return _json_safe(frame.reset_index().to_dict(orient="records"))
+    if type_name == "Series":
+        return {str(k): _json_safe(v) for k, v in value.to_dict().items()}
+    if hasattr(value, "isoformat") and not isinstance(value, (int, float)):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+    try:
+        import numpy as np
+        if isinstance(value, np.floating):
+            number = float(value)
+            return None if math.isnan(number) or math.isinf(number) else number
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.ndarray):
+            return _json_safe(value.tolist())
+    except Exception:
+        pass
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _degraded(endpoint: str, detail: str, **extra: Any) -> dict:
+    body = {
+        "status": "degraded",
+        "endpoint": endpoint,
+        "detail": detail,
+        "live_trading": False,
+    }
+    body.update(extra)
+    return body
+
+
+def _skill_context(task_context: str, agent_name: str) -> str:
+    """Skill graph is optional. Missing OpenAI key or Postgres yields empty context."""
+    try:
+        nodes = traverse_skill_graph(task_context=task_context, agent_name=agent_name, top_k=5)
+        return format_skill_context(nodes)
+    except Exception as exc:
+        LOG.info("Skill graph unavailable for %s: %s", agent_name, exc)
+        return ""
+
+
+def _performance(agent_name: str) -> dict:
+    try:
+        return get_verified_performance(agent_name)
+    except Exception as exc:
+        LOG.info("Verified performance unavailable for %s: %s", agent_name, exc)
+        return {"skill_percentile": 0.5, "verified": False, "degraded": True}
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Start optional pipeline scheduler on startup if env is set; data service health check; shutdown on exit."""
+    """Optional scheduler and data-service probe. Both no-op on Vercel without those services."""
     scheduler = None
-    try:
-        from orchestrator.data_client import health_check
-        if not health_check():
-            print("WARNING: Data service not reachable at startup. Agents may fail on data fetches.")
-        else:
-            print("Data service: connected")
-    except Exception as e:
-        logging.getLogger("orchestrator.api").warning("Data service health check failed: %s", e)
-    try:
-        from orchestrator.scheduler import get_scheduler_config, start_scheduler
-        minutes, cron = get_scheduler_config()
-        if minutes or cron:
-            scheduler = start_scheduler(minutes=minutes, cron=cron)
-            logging.getLogger("orchestrator.api").info(
-                "Pipeline scheduler started (minutes=%s, cron=%s)", minutes, cron
-            )
-    except Exception as e:
-        logging.getLogger("orchestrator.api").warning("Scheduler not started: %s", e)
+    if _paths.on_vercel():
+        LOG.info("Vercel runtime: in-process scheduler is not started (no always-on process).")
+    else:
+        data_url = os.environ.get("DATA_SERVICE_URL", "")
+        if data_url and "localhost" not in data_url and "127.0.0.1" not in data_url:
+            try:
+                health_check = load_local("data_client").health_check
+                if not health_check():
+                    LOG.warning("Data service not reachable at startup.")
+                else:
+                    LOG.info("Data service: connected")
+            except Exception as exc:
+                LOG.warning("Data service health check failed: %s", exc)
+        try:
+            scheduler_mod = load_local("scheduler")
+            minutes, cron = scheduler_mod.get_scheduler_config()
+            if minutes or cron:
+                scheduler = scheduler_mod.start_scheduler(minutes=minutes, cron=cron)
+                LOG.info("Pipeline scheduler started (minutes=%s, cron=%s)", minutes, cron)
+        except Exception as exc:
+            LOG.warning("Scheduler not started: %s", exc)
     yield
     if scheduler:
         scheduler.shutdown(wait=False)
@@ -145,16 +222,80 @@ async def _lifespan(app: FastAPI):
 
 app = FastAPI(
     title="QuantTradingOS API",
-    description="Orchestrator pipeline (regime → portfolio → allocation) plus agent endpoints: execution-discipline, guardian, sentiment, insider, trade-journal, portfolio-report. Phase 3: POST/GET /backtest for agent-triggered backtests (qtos-core).",
+    description=(
+        "Orchestrator pipeline (regime → portfolio → allocation → optional guardian) "
+        "and a qtos-core backtest. Sentiment, insider, and trade-journal endpoints "
+        "degrade to JSON when Finnhub or OpenAI keys are not set. No broker connection."
+    ),
     version="0.3.0",
     lifespan=_lifespan,
 )
 
 
+def _unavailable(exc: Exception):
+    sources = getattr(exc, "sources_tried", None) or []
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "DATA UNAVAILABLE",
+            "detail": str(exc),
+            "sources_tried": sources,
+            "live_trading": False,
+        },
+    )
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    """Live gold dashboard. Renders an explicit error if every market source fails."""
+    page = load_local("live_pipeline")
+    try:
+        payload = page.dashboard_payload(_paths.state_dir())
+        return page.render_dashboard(payload)
+    except Exception as exc:
+        LOG.exception("Dashboard data failed")
+        return page.render_dashboard(None, error=f"DATA UNAVAILABLE. {exc}")
+
+
+@app.get("/api/dashboard")
+def dashboard_json():
+    """Same figures as the dashboard, as JSON."""
+    try:
+        payload = load_local("live_pipeline").dashboard_payload(_paths.state_dir())
+        return _json_safe(payload)
+    except Exception as exc:
+        if exc.__class__.__name__ == "LiveDataUnavailable":
+            return _unavailable(exc)
+        LOG.exception("Dashboard JSON failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.get("/health")
 def health():
-    """Health check."""
-    return {"status": "ok"}
+    """Health check. Does not call external APIs."""
+    return {
+        "status": "ok",
+        "live_trading": False,
+        "broker_connected": False,
+        "runtime": "vercel" if _paths.on_vercel() else "local",
+        "openai_configured": bool(os.environ.get("OPENAI_API_KEY")),
+        "finnhub_configured": bool(os.environ.get("FINNHUB_API_KEY")),
+        "agents": _paths.vendored_agents(),
+        "prices": "live",
+    }
+
+
+@app.get("/regime")
+def regime():
+    """Market regime on live gold, for D1 plus H4, H1, and M15."""
+    try:
+        decision = load_local("live_pipeline").gold_regimes(_paths.state_dir())
+        return _json_safe(decision)
+    except Exception as exc:
+        if exc.__class__.__name__ == "LiveDataUnavailable":
+            return _unavailable(exc)
+        LOG.exception("Regime failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/decision", response_model=dict)
@@ -164,12 +305,41 @@ def run_decision(body: Optional[DecisionRequest] = None):
     Optionally pass execution_trades_path + execution_plan_path for real discipline score; set include_guardian=True for guardian guardrails.
     """
     req = body or DecisionRequest()
-    prices_path = _resolve_path(req.prices_path, DEFAULT_PRICES)
-    holdings_path = _resolve_path(req.holdings_path, DEFAULT_HOLDINGS)
-    config_path = _resolve_path(None, DEFAULT_CONFIG)
-    state_dir = DEFAULT_STATE_DIR
+    if not req.prices_path:
+        try:
+            result = load_local("live_pipeline").live_risk_decision(
+                _paths.state_dir(),
+                _paths.default_config(),
+                execution_score=req.execution_score,
+                include_guardian=req.include_guardian,
+            )
+        except Exception as exc:
+            if exc.__class__.__name__ == "LiveDataUnavailable":
+                return _unavailable(exc)
+            LOG.exception("Live decision failed")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        regime_performance = _performance("Market-Regime-Agent")
+        sentiment_performance = _performance("Sentiment-Shift-Alert-Agent")
+        insider_performance = _performance("Equity-Insider-Intelligence-Agent")
+        result["verified_performance"] = {
+            "regime": regime_performance,
+            "sentiment": sentiment_performance,
+            "insider": insider_performance,
+            "total_weight": (
+                regime_performance["skill_percentile"]
+                + sentiment_performance["skill_percentile"]
+                + insider_performance["skill_percentile"]
+            ),
+        }
+        result["skill_context_loaded"] = False
+        return _json_safe(result)
+
+    prices_path = _resolve_path(req.prices_path, _paths.default_prices())
+    holdings_path = _resolve_path(req.holdings_path, _paths.default_holdings())
+    config_path = _resolve_path(None, _paths.default_config())
+    state_dir = _paths.state_dir()
     exec_trades = _resolve_path(req.execution_trades_path, Path()) if req.execution_trades_path else None
-    exec_plan = _resolve_path(req.execution_plan_path, DEFAULT_PLAN) if req.execution_plan_path else None
+    exec_plan = _resolve_path(req.execution_plan_path, _paths.default_plan()) if req.execution_plan_path else None
     if exec_trades and not exec_trades.exists():
         exec_trades = None
     if exec_plan and not exec_plan.exists():
@@ -182,9 +352,8 @@ def run_decision(body: Optional[DecisionRequest] = None):
     if not config_path.exists():
         raise HTTPException(status_code=500, detail=f"Config not found: {config_path}")
 
-    from orchestrator.run import run_pipeline
+    run_pipeline = load_local("run").run_pipeline
 
-    # Skill graph context for each agent (injected before agent calls)
     try:
         import pandas as pd
         prices_header = pd.read_csv(prices_path, nrows=0)
@@ -193,36 +362,24 @@ def run_decision(body: Optional[DecisionRequest] = None):
             symbols = ["SPY", "QQQ", "TLT"]
     except Exception:
         symbols = ["SPY", "QQQ", "TLT"]
-    regime_task_context = f"Market regime detection and classification. Current symbols: {symbols}. Task: classify current market regime."
-    regime_skills = traverse_skill_graph(
-        task_context=regime_task_context,
-        agent_name="Market-Regime-Agent",
-        top_k=5,
+    regime_skill_context = _skill_context(
+        f"Market regime detection and classification. Current symbols: {symbols}. Task: classify current market regime.",
+        "Market-Regime-Agent",
     )
-    regime_skill_context = format_skill_context(regime_skills)
-
-    allocation_task_context = "Capital allocation and position sizing given regime and portfolio state."
-    allocation_skills = traverse_skill_graph(
-        task_context=allocation_task_context,
-        agent_name="Capital-Allocation-Agent",
-        top_k=5,
+    allocation_skill_context = _skill_context(
+        "Capital allocation and position sizing given regime and portfolio state.",
+        "Capital-Allocation-Agent",
     )
-    allocation_skill_context = format_skill_context(allocation_skills)
-
     guardian_skill_context = ""
     if req.include_guardian:
-        guardian_task_context = "Pre-trade risk evaluation, position sizing, and stop loss. Current regime and portfolio drawdown context."
-        guardian_skills = traverse_skill_graph(
-            task_context=guardian_task_context,
-            agent_name="Capital-Guardian-Agent",
-            top_k=5,
+        guardian_skill_context = _skill_context(
+            "Pre-trade risk evaluation, position sizing, and stop loss. Current regime and portfolio drawdown context.",
+            "Capital-Guardian-Agent",
         )
-        guardian_skill_context = format_skill_context(guardian_skills)
 
-    # Verified performance for Sigmodx-style weighting (when combining intelligence signals)
-    regime_performance = get_verified_performance("Market-Regime-Agent")
-    sentiment_performance = get_verified_performance("Sentiment-Shift-Alert-Agent")
-    insider_performance = get_verified_performance("Equity-Insider-Intelligence-Agent")
+    regime_performance = _performance("Market-Regime-Agent")
+    sentiment_performance = _performance("Sentiment-Shift-Alert-Agent")
+    insider_performance = _performance("Equity-Insider-Intelligence-Agent")
     total_weight = (
         regime_performance["skill_percentile"]
         + sentiment_performance["skill_percentile"]
@@ -253,7 +410,8 @@ def run_decision(body: Optional[DecisionRequest] = None):
             guardian_skill_context=guardian_skill_context or None,
         )
         result["verified_performance"] = result_verified
-        return result
+        result["skill_context_loaded"] = bool(regime_skill_context or allocation_skill_context)
+        return _json_safe(result)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -280,32 +438,98 @@ def run_decision_get(
 # ---------- Backtest (Phase 3: agent-integrated backtesting) ----------
 
 
+def _live_buy_and_hold(body: BacktestRequest) -> dict:
+    """qtos-core buy-and-hold on live daily bars. Sample CSV is never substituted."""
+    import pandas as pd
+
+    bars = load_local("live_data").get_ohlc(body.symbol, "D1")
+    data = bars.df.copy()
+    data = data.loc[data.index >= pd.Timestamp("2026-01-01", tz="UTC")]
+    if len(data) < 2:
+        raise load_local("live_data").LiveDataUnavailable(
+            f"DATA UNAVAILABLE: {body.symbol} has fewer than two daily bars in 2026",
+            [bars.source],
+        )
+    data.attrs["symbol"] = bars.instrument
+    first = float(data["close"].iloc[0])
+    quantity = body.quantity
+    note = None
+    if quantity * first > body.initial_cash:
+        quantity = max(0.001, round(body.initial_cash * 0.95 / first, 4))
+        note = (
+            "Requested quantity cost more than the starting cash at the first live price, "
+            f"so quantity was reduced to {quantity}."
+        )
+    runner = load_local("backtest_runner")
+    result = runner.run_backtest(
+        data=data,
+        symbol=bars.instrument,
+        initial_cash=body.initial_cash,
+        quantity=quantity,
+        strategy_type=body.strategy_type,
+    )
+    result["data_source"] = bars.source
+    result["last_bar"] = bars.last_bar
+    result["symbol_used"] = bars.symbol_used
+    result["window"] = "2026-01-01 to last daily bar"
+    result["quantity_used"] = quantity
+    result["live_trading"] = False
+    if note:
+        result["note"] = note
+    return result
+
+
 @app.post("/backtest", response_model=dict)
 def run_backtest_post(body: BacktestRequest):
     """
-    Run a backtest using qtos-core. Data from CSV path or data-ingestion-service (set DATA_SERVICE_URL).
-    Agents can call this to validate a signal before alerting (e.g. only alert if sharpe_ratio > threshold).
+    Buy-and-hold on live daily bars by default. An explicit csv_path is honored.
+    Sample prices are not used when live data is missing.
     """
+    source = (body.data_source or "live").lower()
+    if source == "csv" and not body.csv_path:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "DATA UNAVAILABLE",
+                "detail": "csv_path is required. Sample prices are not used.",
+                "sources_tried": [],
+                "live_trading": False,
+            },
+        )
+    if source == "live":
+        try:
+            return _json_safe(_live_buy_and_hold(body))
+        except Exception as exc:
+            if exc.__class__.__name__ == "LiveDataUnavailable":
+                return _unavailable(exc)
+            LOG.exception("Live backtest failed")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     csv_path = _resolve_path(body.csv_path, Path()) if body.csv_path else None
     if csv_path is not None and not csv_path.exists():
         raise HTTPException(status_code=400, detail=f"CSV not found: {csv_path}")
     try:
-        from orchestrator.backtest_runner import run_backtest_from_request
-        return run_backtest_from_request(
+        run_backtest_from_request = load_local("backtest_runner").run_backtest_from_request
+        result = run_backtest_from_request(
             csv_path=csv_path,
             symbol=body.symbol.upper(),
-            data_source=body.data_source,
+            data_source=source,
             initial_cash=body.initial_cash,
             quantity=body.quantity,
             strategy_type=body.strategy_type,
             period=body.period,
         )
+        if csv_path is not None:
+            result["data_source"] = f"file {csv_path}"
+        return _json_safe(result)
     except ImportError as e:
         raise HTTPException(
             status_code=503,
             detail="Backtest requires qtos-core as sibling of orchestrator. Clone qtos-core into the workspace.",
         )
     except FileNotFoundError as e:
+        if "DATA UNAVAILABLE" in str(e):
+            return _unavailable(e)
         raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -316,8 +540,8 @@ def run_backtest_post(body: BacktestRequest):
 
 @app.get("/backtest", response_model=dict)
 def run_backtest_get(
-    symbol: str = "SPY",
-    data_source: str = "csv",
+    symbol: str = "XAUUSD",
+    data_source: str = "live",
     csv_path: Optional[str] = None,
     initial_cash: float = 100_000.0,
     quantity: float = 50.0,
@@ -354,14 +578,17 @@ def run_execution_discipline(
     """
     import json
     import pandas as pd
-    from orchestrator.run import _setup_paths
 
-    _setup_paths(extra=["Execution-Discipline-Agent"])
-    from src.agent import ExecutionDisciplineAgent  # Execution-Discipline-Agent
+    try:
+        ExecutionDisciplineAgent = _loader.import_agent_attr(
+            "Execution-Discipline-Agent", "src.agent", "ExecutionDisciplineAgent"
+        )
+    except ImportError as exc:
+        return _degraded("execution-discipline", str(exc))
 
     if trades_path and plan_path:
         tpath = _resolve_path(trades_path, Path())
-        ppath = _resolve_path(plan_path, DEFAULT_PLAN)
+        ppath = _resolve_path(plan_path, _paths.default_plan())
         if not tpath.exists() or not ppath.exists():
             raise HTTPException(status_code=400, detail="trades_path and plan_path must exist")
         trades_df = pd.read_csv(tpath)
@@ -379,12 +606,12 @@ def run_execution_discipline(
     else:
         raise HTTPException(status_code=400, detail="Provide (trades_path + plan_path) or (trades_file + plan_json)")
 
-    state_dir = DEFAULT_STATE_DIR
+    state_dir = _paths.state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
     agent = ExecutionDisciplineAgent(memory_path=str(state_dir / "discipline_memory.json"))
     report = agent.run(trades_df, plan, regime_label)
     # Cache score so next /decision (without trades+plan) uses it
-    from orchestrator.run import set_cached_discipline_score
+    set_cached_discipline_score = load_local("run").set_cached_discipline_score
     set_cached_discipline_score(state_dir, report.compliance_score)
     return {
         "compliance_score": report.compliance_score,
@@ -401,7 +628,10 @@ def run_guardian(body: GuardianRequest):
     # Pass regime as "regime_label" so _run_guardian maps it; for API we already have trend/range/choppy so use a fake label that maps correctly
     label_map = {"trend": "Uptrend", "range": "Range", "choppy": "Choppy"}
     regime_label = label_map.get(body.regime.lower(), body.regime)
-    from orchestrator.run import _run_guardian
+    try:
+        _run_guardian = load_local("run")._run_guardian
+    except ImportError as exc:
+        return _degraded("guardian", str(exc))
 
     result = _run_guardian(
         total_value=body.account_size,
@@ -413,23 +643,27 @@ def run_guardian(body: GuardianRequest):
         price=body.price,
         atr=body.atr,
     )
-    return result
+    return _json_safe(result)
 
 
 @app.post("/sentiment-alert", response_model=dict)
 def run_sentiment_alert(body: SentimentRequest):
-    """Run Sentiment-Shift-Alert-Agent: fetch news for symbol, infer sentiment (score, confidence, explanation)."""
+    """Run Sentiment-Shift-Alert-Agent. Degrades when Finnhub or OpenAI keys are absent."""
     finnhub_key = body.finnhub_key or os.environ.get("FINNHUB_API_KEY")
     openai_key = body.openai_key or os.environ.get("OPENAI_API_KEY")
     if not finnhub_key or not openai_key:
-        raise HTTPException(status_code=400, detail="Set finnhub_key and openai_key in body or FINNHUB_API_KEY and OPENAI_API_KEY in env")
-
-    _setup_paths_agent("Sentiment-Shift-Alert-Agent")
-    from app import get_company_news, infer_sentiment  # Sentiment-Shift-Alert-Agent
-
-    news = get_company_news(body.symbol, finnhub_key)
-    result = infer_sentiment(openai_key, body.symbol, news)
-    return result
+        return _degraded(
+            "sentiment-alert",
+            "Finnhub and OpenAI keys are not set. Pass finnhub_key and openai_key in the body or set FINNHUB_API_KEY and OPENAI_API_KEY. This deployment stores no secrets.",
+            symbol=body.symbol,
+        )
+    try:
+        module = _loader.load_agent_module("Sentiment-Shift-Alert-Agent", "app")
+        news = module.get_company_news(body.symbol, finnhub_key)
+        return _json_safe(module.infer_sentiment(openai_key, body.symbol, news))
+    except Exception as exc:
+        LOG.info("Sentiment alert degraded: %s", exc)
+        return _degraded("sentiment-alert", str(exc), symbol=body.symbol)
 
 
 @app.post("/insider-report", response_model=dict)
@@ -438,28 +672,25 @@ def run_insider_report(body: InsiderReportRequest):
     finnhub_key = body.finnhub_key or os.environ.get("FINNHUB_API_KEY")
     openai_key = body.openai_key or os.environ.get("OPENAI_API_KEY")
     if not finnhub_key or not openai_key:
-        raise HTTPException(status_code=400, detail="Set finnhub_key and openai_key in body or env")
-
-    _setup_paths_agent("Equity-Insider-Intelligence-Agent")
-    from app import finnhub_get_insider_transactions, finnhub_get_company_news, get_price_snapshot, build_report_with_openai
-    import pandas as pd
-
-    symbol = body.symbol.upper()
-    insider = finnhub_get_insider_transactions(symbol, finnhub_key)
-    news = finnhub_get_company_news(symbol, finnhub_key)
-    price = get_price_snapshot(symbol)
-    insider_df = pd.DataFrame(insider.get("data", [])[:50])
-    news_df = pd.DataFrame(news[:20]) if news else pd.DataFrame()
-    report = build_report_with_openai(openai_key, symbol, price, insider_df, news_df)
-    return {"symbol": symbol, "report": report}
-
-
-def _setup_paths_agent(name: str) -> None:
-    if str(ROOT) not in __import__("sys").path:
-        __import__("sys").path.insert(0, str(ROOT))
-    agent_root = ROOT / name
-    if agent_root.exists() and str(agent_root) not in __import__("sys").path:
-        __import__("sys").path.insert(0, str(agent_root))
+        return _degraded(
+            "insider-report",
+            "Finnhub and OpenAI keys are not set. Pass them in the body or via the environment. This deployment stores no secrets.",
+            symbol=body.symbol,
+        )
+    try:
+        import pandas as pd
+        module = _loader.load_agent_module("Equity-Insider-Intelligence-Agent", "app")
+        symbol = body.symbol.upper()
+        insider = module.finnhub_get_insider_transactions(symbol, finnhub_key)
+        news = module.finnhub_get_company_news(symbol, finnhub_key)
+        price = module.get_price_snapshot(symbol)
+        insider_df = pd.DataFrame(insider.get("data", [])[:50])
+        news_df = pd.DataFrame(news[:20]) if news else pd.DataFrame()
+        report = module.build_report_with_openai(openai_key, symbol, price, insider_df, news_df)
+        return {"symbol": symbol, "report": report, "status": "ok"}
+    except Exception as exc:
+        LOG.info("Insider report degraded: %s", exc)
+        return _degraded("insider-report", str(exc), symbol=body.symbol)
 
 
 @app.post("/trade-journal", response_model=dict)
@@ -480,10 +711,16 @@ def run_trade_journal(
     openai_key = (body.openai_key if body else None) or openai_key_form or os.environ.get("OPENAI_API_KEY")
     trades_json = body.trades_json if body else None
     if not openai_key:
-        raise HTTPException(status_code=400, detail="Set openai_key or OPENAI_API_KEY")
-
-    _setup_paths_agent("Trade-Journal-Coach-Agent")
-    from app import load_trades_df, coach_report  # Trade-Journal-Coach-Agent
+        return _degraded(
+            "trade-journal",
+            "OpenAI key is not set. Pass openai_key or set OPENAI_API_KEY. This deployment stores no secrets.",
+        )
+    try:
+        journal = _loader.load_agent_module("Trade-Journal-Coach-Agent", "app")
+    except ImportError as exc:
+        return _degraded("trade-journal", str(exc))
+    load_trades_df = journal.load_trades_df
+    coach_report = journal.coach_report
 
     # Build payload for coach: metrics dict
     if trades_file:
@@ -515,19 +752,26 @@ def run_trade_journal(
         "profit_factor": float(wins["pnl"].sum() / abs(losses["pnl"].sum())) if len(losses) and losses["pnl"].sum() != 0 else 0,
         "expectancy": float(df["pnl"].mean()),
     }
-    report = coach_report(openai_key, payload)
-    return {"metrics": payload, "coaching_report": report}
+    try:
+        report = coach_report(openai_key, payload)
+    except Exception as exc:
+        LOG.info("Trade journal coaching degraded: %s", exc)
+        return _degraded("trade-journal", str(exc), metrics=_json_safe(payload))
+    return {"status": "ok", "metrics": _json_safe(payload), "coaching_report": report}
 
 
 @app.post("/portfolio-report", response_model=dict)
 def run_portfolio_report(body: PortfolioReportRequest):
     """Standalone portfolio analytics (Portfolio-Analyst-Agent compute_portfolio). No allocation."""
-    holdings_path = _resolve_path(body.holdings_path, DEFAULT_HOLDINGS)
-    prices_path = _resolve_path(body.prices_path, DEFAULT_PRICES) if body.prices_path else None
+    holdings_path = _resolve_path(body.holdings_path, _paths.default_holdings())
+    prices_path = _resolve_path(body.prices_path, _paths.default_prices())
     if not holdings_path.exists():
         raise HTTPException(status_code=400, detail=f"Holdings file not found: {holdings_path}")
 
-    from orchestrator.run import load_prices, prices_for_portfolio, run_portfolio
+    run_mod = load_local("run")
+    load_prices = run_mod.load_prices
+    prices_for_portfolio = run_mod.prices_for_portfolio
+    run_portfolio = run_mod.run_portfolio
 
     prices_df = prices_for_portfolio(load_prices(prices_path)) if prices_path and prices_path.exists() else None
     if prices_df is None or prices_df.empty:
@@ -535,12 +779,17 @@ def run_portfolio_report(body: PortfolioReportRequest):
         import pandas as pd
         h = pd.read_csv(holdings_path)
         symbols = h["symbol"].tolist()
-        _setup_paths_agent("Portfolio-Analyst-Agent")
-        from app import fetch_prices
-        prices_df = fetch_prices(symbols)
+        try:
+            fetch_prices = _loader.import_agent_attr("Portfolio-Analyst-Agent", "app", "fetch_prices")
+            prices_df = fetch_prices(symbols)
+        except Exception as exc:
+            return _degraded(
+                "portfolio-report",
+                f"Price file did not cover holdings and yfinance failed: {exc}",
+            )
     result = run_portfolio(holdings_path, prices_df)
     # Make JSON-serializable (holdings is a DataFrame)
     if "holdings" in result and hasattr(result["holdings"], "to_dict"):
         result = dict(result)
         result["holdings"] = result["holdings"].to_dict(orient="records")
-    return result
+    return _json_safe(result)

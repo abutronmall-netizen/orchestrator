@@ -13,20 +13,29 @@ import os
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+try:
+    from orchestrator.paths import agent_dir, workspace_root
+except ImportError:
+    from paths import agent_dir, workspace_root
+
 LOG = logging.getLogger("orchestrator.backtest_runner")
+
+
+def _qtos_root() -> Path:
+    try:
+        return agent_dir("qtos-core")
+    except ImportError:
+        return workspace_root() / "qtos-core"
 
 
 def _ensure_qtos_core_path() -> None:
     """Add qtos-core to sys.path so backtesting and qtos_core can be imported."""
     import sys
-    qtos_core_root = ROOT / "qtos-core"
+    qtos_core_root = _qtos_root()
     if not qtos_core_root.exists():
         raise ImportError("qtos-core not found as sibling of orchestrator. Clone qtos-core into the workspace.")
     if str(qtos_core_root) not in sys.path:
         sys.path.insert(0, str(qtos_core_root))
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
 
 
 def load_ohlcv_from_csv(csv_path: Path, symbol: str) -> Any:
@@ -152,12 +161,9 @@ def run_backtest_from_request(
         data = load_ohlcv_from_data_service(symbol, period=period)
     else:
         if not csv_path or not csv_path.exists():
-            # Default sample data in qtos-core
-            default_csv = ROOT / "qtos-core" / "examples" / "data" / "sample_ohlcv.csv"
-            if default_csv.exists():
-                csv_path = default_csv
-            else:
-                raise FileNotFoundError(f"CSV not found: {csv_path}")
+            raise FileNotFoundError(
+                "DATA UNAVAILABLE: csv_path was not provided. Sample prices are not used."
+            )
         data = load_ohlcv_from_csv(csv_path, symbol)
 
     return run_backtest(

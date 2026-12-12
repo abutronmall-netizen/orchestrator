@@ -1,0 +1,29 @@
+{
+  "base_risk_per_trade": 0.01,
+  "max_portfolio_heat": 0.2,
+  "heat_near_limit_threshold": 0.85,
+  "drawdown_thresholds": {
+    "warning": 0.05,
+    "critical": 0.1,
+    "hard_stop": 0.15,
+    "reduced_multiplier": 0.5
+  },
+  "regime_multipliers": {
+    "trend": 1.1,
+    "trending": 1.0,
+    "range": 0.7,
+    "chop": 0.7,
+    "ranging": 0.7,
+    "high_vol": 0.5,
+    "volatile": 0.5,
+    "unknown": 0.5
+  },
+  "min_execution_score": 0.6,
+  "execution_score_scale": 1.0,
+  "min_confidence_threshold": 0.5,
+  "low_confidence_penalty": 0.8,
+  "min_position_size_multiplier": 0.0,
+  "max_position_size_multiplier": 1.0,
+  "min_risk_per_trade": 0.0,
+  "max_risk_per_trade": 0.01
+}

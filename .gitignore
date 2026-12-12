@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.vercel/
 
 # Never commit real API keys. Use .env (copy from .env.example) or pass keys in request body.
 .env

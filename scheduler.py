@@ -17,40 +17,41 @@ import argparse
 import logging
 import os
 import sys
-from pathlib import Path
 
-# Repo root = parent of orchestrator/
-ROOT = Path(__file__).resolve().parent.parent
+try:
+    from orchestrator.bootstrap import ensure_orchestrator_package, load_local
+except ImportError:
+    from bootstrap import ensure_orchestrator_package, load_local
 
-# Default paths (same as run.py)
-DEFAULT_PRICES = ROOT / "Market-Regime-Agent" / "data" / "sample_prices.csv"
-DEFAULT_HOLDINGS = ROOT / "Portfolio-Analyst-Agent" / "portfolio.csv"
-DEFAULT_CONFIG = ROOT / "Capital-Allocation-Agent" / "config.yaml"
-DEFAULT_STATE_DIR = ROOT / "orchestrator" / "state"
+ensure_orchestrator_package()
+_paths = load_local("paths")
 
 LOG = logging.getLogger("orchestrator.scheduler")
 
 
 def _run_scheduled_pipeline() -> None:
     """Run the full pipeline with default paths. Called by APScheduler."""
-    from orchestrator.run import run_pipeline
+    run_pipeline = load_local("run").run_pipeline
+    prices = _paths.default_prices()
+    holdings = _paths.default_holdings()
+    config = _paths.default_config()
 
-    if not DEFAULT_PRICES.exists():
-        LOG.warning("Skipping scheduled run: prices file not found %s", DEFAULT_PRICES)
+    if not prices.exists():
+        LOG.warning("Skipping scheduled run: prices file not found %s", prices)
         return
-    if not DEFAULT_HOLDINGS.exists():
-        LOG.warning("Skipping scheduled run: holdings file not found %s", DEFAULT_HOLDINGS)
+    if not holdings.exists():
+        LOG.warning("Skipping scheduled run: holdings file not found %s", holdings)
         return
-    if not DEFAULT_CONFIG.exists():
-        LOG.warning("Skipping scheduled run: config not found %s", DEFAULT_CONFIG)
+    if not config.exists():
+        LOG.warning("Skipping scheduled run: config not found %s", config)
         return
 
     try:
         result = run_pipeline(
-            prices_path=DEFAULT_PRICES,
-            holdings_path=DEFAULT_HOLDINGS,
-            config_path=DEFAULT_CONFIG,
-            state_dir=DEFAULT_STATE_DIR,
+            prices_path=prices,
+            holdings_path=holdings,
+            config_path=config,
+            state_dir=_paths.state_dir(),
         )
         regime = result.get("regime", {})
         decision = result.get("decision", {})
@@ -151,9 +152,6 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
 
     scheduler = start_scheduler(minutes=minutes, cron=cron)
     try:

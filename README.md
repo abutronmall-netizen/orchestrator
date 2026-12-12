@@ -279,6 +279,16 @@ Swagger UI at `/docs` shows the optional body fields for each endpoint so users 
 - **Real score:** Pass `execution_trades_path` and `execution_plan_path` to `/decision` (or call `POST /execution-discipline`) to run Execution-Discipline-Agent; the compliance score is used and **cached** in `state/discipline_last_score.json`.
 - **Cached score:** When `/decision` is called without trades+plan, the pipeline uses the last cached score if present; otherwise it uses 0.88. So run Execution-Discipline (or `/execution-discipline`) periodically with your latest trades; subsequent `/decision` calls use that score until the next run.
 
+## Vercel Hobby
+
+This repo is self-contained for Vercel's Python runtime. Sibling agents are vendored under `vendor/` (see `vendor/NOTICE.md`) and the ASGI app is `main:app` (`pyproject.toml`, `vercel.json`). `GET /` is a status page; Swagger stays at `/docs`.
+
+`/regime`, `/decision`, and `/backtest` use live OHLC from the Yahoo Finance chart API, with Stooq as a fallback. Gold prefers a spot symbol and labels COMEX `GC=F` when spot is unavailable. If every live source fails, the response is `DATA UNAVAILABLE`. The bundled sample file is not used. No broker credentials are read and no orders are placed. `/` is a live gold dashboard with a 2026 year-to-date H1 backtest.
+
+Without `OPENAI_API_KEY` and `FINNHUB_API_KEY`, `/sentiment-alert`, `/insider-report`, and `/trade-journal` return JSON with `status: degraded` instead of calling those APIs. The skill graph does the same when Postgres or an OpenAI key is absent. Do not commit secrets.
+
+Hobby limits this function to one region, 2 GB / 1 vCPU, and 300 seconds. `vercel.json` sets `maxDuration` to 60 seconds on `main.py`. `psycopg2` and Streamlit are not installed.
+
 ## Next steps
 
 - Optionally expose **OpenAPI JSON** as a static file for external tooling.

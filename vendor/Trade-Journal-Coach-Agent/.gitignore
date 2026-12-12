@@ -1,0 +1,12 @@
+# local state
+.env
+journal_memory.json
+
+# python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# mac
+.DS_Store
